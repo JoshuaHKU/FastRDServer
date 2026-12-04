@@ -1,0 +1,16 @@
+# FastRDServer / FastRDRelay logs (1.8.0). Install as /etc/logrotate.d/fastrdserver.
+# The units append to these files (StandardOutput=append:...), so the process
+# keeps its file descriptor: copytruncate instead of a rename + signal.
+/home/FastRDSvr/logs/*.log /home/FastRDSvr/logs/*.error {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    # If /home/FastRDSvr/logs is writable by a non-root user, logrotate insists
+    # on running as that user; uncomment then (the log files must be writable
+    # by fastrd):
+    # su fastrd fastrd
+}

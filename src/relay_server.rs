@@ -93,6 +93,7 @@ pub async fn start_with_bind(
                 crate::common::listen_tcp(bind_addr, port).await?,
                 crate::common::listen_tcp(bind_addr, port2).await?,
                 crate::common::listen_console(bind_addr, port).await?,
+                udp_bind_addr(bind_addr, port),
                 &key,
             )
             .await;
@@ -337,12 +338,56 @@ async fn io_loop(
     listener: TcpListener,
     listener2: TcpListener,
     listener_console: Option<TcpListener>,
+    udp_addr: Option<SocketAddr>,
     key: &str,
 ) {
     check_params();
     let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
+    // 1.9.1 (P1-c): KCP legs over UDP on the same port number.
+    let (kcp_tx, mut kcp_rx) = tokio::sync::mpsc::channel::<crate::relay_udp::Accepted>(64);
+    let udp_task = match udp_addr {
+        Some(a) => match tokio::net::UdpSocket::bind(a).await {
+            Ok(udp) => {
+                log::info!("Listening on udp :{} (KCP relay legs)", a.port());
+                let blocked = |ip: IpAddr| {
+                    BLOCKLIST
+                        .try_read()
+                        .map(|b| b.contains(&ip.to_string()))
+                        .unwrap_or(false)
+                };
+                Some(tokio::spawn(crate::relay_udp::serve(
+                    std::sync::Arc::new(udp),
+                    blocked,
+                    kcp_tx,
+                )))
+            }
+            Err(e) => {
+                log::error!("relay udp bind {} failed, TCP only: {}", a, e);
+                None
+            }
+        },
+        None => {
+            log::info!("Relay over UDP disabled (FAST_RELAY_UDP=N)");
+            None
+        }
+    };
+    let _udp_task = AbortOnDrop(udp_task);
     loop {
         tokio::select! {
+            Some(acc) = kcp_rx.recv() => {
+                let ip = acc.addr.ip().to_string();
+                if BLOCKLIST.read().await.get(&ip).is_some() {
+                    log::info!("{} blocked", ip);
+                    continue;
+                }
+                log::info!("Relay KCP leg from {} (fec {})", acc.addr, acc.fec_k);
+                let key = key.to_owned();
+                let limiter = limiter.clone();
+                let addr = acc.addr;
+                tokio::spawn(async move {
+                    make_pair_(KcpLeg { stream: acc.stream, _guard: acc.guard, rtt: acc.rtt }, addr, &key, limiter).await;
+                });
+            }
             res = listener.accept() => {
                 match res {
                     Ok((stream, addr))  => {
@@ -381,6 +426,31 @@ async fn io_loop(
             }
         }
     }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            t.abort();
+        }
+    }
+}
+
+/// Where the UDP side of the relay listens, or `None` when it is switched off.
+/// IPv4 only: an IPv6 client simply keeps its TCP leg.
+fn udp_bind_addr(bind_addr: Option<IpAddr>, port: u16) -> Option<SocketAddr> {
+    if !crate::relay_udp::enabled() {
+        return None;
+    }
+    let ip = match bind_addr {
+        Some(IpAddr::V4(v4)) => IpAddr::V4(v4),
+        Some(IpAddr::V6(v6)) if v6.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        Some(IpAddr::V6(_)) => return None,
+        None => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    };
+    Some(SocketAddr::new(ip, port))
 }
 
 async fn handle_connection(
@@ -470,7 +540,17 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                 if !rf.uuid.is_empty() {
                     let mut peer = PEERS.lock().await.remove(&rf.uuid);
                     if let Some(peer) = peer.as_mut() {
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                        log::info!(
+                            "Relayrequest {} from {} got paired ({}<->{})",
+                            rf.uuid,
+                            addr,
+                            stream.kind(),
+                            peer.kind()
+                        );
+                        // 1.9.2 P1-e: each KCP leg can now report the other's
+                        // round trip to path probes.
+                        stream.set_peer_rtt(peer.leg_rtt());
+                        peer.set_peer_rtt(stream.leg_rtt());
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
                         if !stream.is_ws() && !peer.is_ws() {
@@ -628,6 +708,61 @@ trait StreamTrait: Send + Sync + 'static {
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()>;
     fn is_ws(&self) -> bool;
     fn set_raw(&mut self);
+    /// Transport of this leg, for the pairing log.
+    fn kind(&self) -> &'static str {
+        if self.is_ws() {
+            "ws"
+        } else {
+            "tcp"
+        }
+    }
+    /// 1.9.2 P1-e: this leg's measured round trip (KCP legs only).
+    fn leg_rtt(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        None
+    }
+    /// 1.9.2 P1-e: the paired leg's round trip, for path probe replies.
+    fn set_peer_rtt(&mut self, _peer: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) {}
+}
+
+/// A relay leg over KCP/UDP (1.9.1, P1-c). Behaves as a raw TCP leg; the guard
+/// keeps its KCP endpoint and UDP pump alive for as long as the leg lives.
+struct KcpLeg {
+    stream: FramedStream,
+    _guard: crate::relay_udp::SessionGuard,
+    rtt: crate::relay_udp::LegRtt,
+}
+
+#[async_trait]
+impl StreamTrait for KcpLeg {
+    async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
+        self.stream.next().await
+    }
+
+    async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
+        self.stream.send_bytes(bytes).await
+    }
+
+    fn is_ws(&self) -> bool {
+        false
+    }
+
+    fn set_raw(&mut self) {
+        self.stream.set_raw();
+    }
+
+    fn kind(&self) -> &'static str {
+        "kcp"
+    }
+
+    fn leg_rtt(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
+        Some(self.rtt.own.clone())
+    }
+
+    fn set_peer_rtt(&mut self, peer: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) {
+        if let Ok(mut p) = self.rtt.peer.lock() {
+            *p = peer;
+        }
+    }
 }
 
 #[async_trait]
@@ -680,4 +815,227 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     fn set_raw(&mut self) {}
+}
+
+#[cfg(test)]
+mod udp_tests {
+    //! 1.9.1 (P1-c): KCP relay legs end to end, through `serve` and
+    //! `make_pair_`, against KCP and TCP partners.
+    use super::*;
+    use crate::relay_udp::{self, FecDecoder, FecEncoder, KCP_HDR};
+    use hbb_common::{
+        bytes_codec::BytesCodec,
+        tcp::DynTcpStream,
+        tokio::{net::UdpSocket, sync::oneshot},
+        tokio_util::codec::Framed,
+    };
+    use kcp_sys::endpoint::KcpEndpoint;
+    use std::sync::Arc;
+
+    struct Client {
+        stream: FramedStream,
+        _endpoint: KcpEndpoint,
+        _stop: oneshot::Sender<()>,
+        /// P1-e: send one `FRP1` path probe (seq) / its reply, raw.
+        probe: tokio::sync::mpsc::Sender<u32>,
+        replies: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    }
+
+    /// What FastRustDesk's `connect_relay_kcp` does, minimal.
+    async fn kcp_client(relay: SocketAddr, fec_k: u8) -> ResultType<Client> {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        udp.connect(relay).await?;
+        let mut endpoint = KcpEndpoint::new();
+        endpoint.set_kcp_config_factory(relay_udp::kcp_factory());
+        endpoint.run().await;
+        let input = endpoint.input_sender();
+        let mut output = endpoint.output_receiver().unwrap();
+        let (stop, mut stop_rx) = oneshot::channel::<()>();
+        let (probe, mut probe_rx) = tokio::sync::mpsc::channel::<u32>(4);
+        let (reply_tx, replies) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let u = udp.clone();
+        tokio::spawn(async move {
+            let mut enc = FecEncoder::new(fec_k);
+            let mut dec = FecDecoder::new();
+            let mut buf = vec![0u8; 2048];
+            let mut hdr: Option<Vec<u8>> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    Some(d) = output.recv() => {
+                        let d = d.inner();
+                        hdr = Some(d[..12].to_vec());
+                        let (p, par) = enc.push(&d);
+                        let _ = u.send(&p).await;
+                        if let Some(par) = par { let _ = u.send(&par).await; }
+                        // No flush timer here: the path is lossless.
+                    }
+                    Some(seq) = probe_rx.recv() => {
+                        let Some(h) = hdr.clone() else { continue };
+                        let mut p = h;
+                        p.extend_from_slice(&[0x20, 0]);
+                        p.extend_from_slice(b"FRP1");
+                        p.extend_from_slice(&seq.to_be_bytes());
+                        p.resize(200, 0x5a);
+                        let (w, par) = enc.push(&p);
+                        let _ = u.send(&w).await;
+                        if let Some(par) = par { let _ = u.send(&par).await; }
+                    }
+                    Ok(n) = u.recv(&mut buf) => {
+                        for d in dec.push(&buf[..n], fec_k > 0) {
+                            if d.len() >= KCP_HDR + 4 && d[12] & 0x40 != 0 && &d[KCP_HDR..KCP_HDR + 4] == b"FRP1" {
+                                let _ = reply_tx.send(d.to_vec()).await;
+                                continue;
+                            }
+                            if d.len() >= KCP_HDR {
+                                let _ = input.send(BytesMut::from(&d[..]).into()).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut hello = relay_udp::HELLO.to_vec();
+        hello.push(fec_k);
+        let conn = endpoint
+            .connect(Duration::from_millis(800), 0, 0, Bytes::from(hello))
+            .await?;
+        let s = kcp_sys::stream::KcpStream::new(&endpoint, conn)
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("no stream"))?;
+        Ok(Client {
+            stream: FramedStream(
+                Framed::new(DynTcpStream(Box::new(s)), BytesCodec::new()),
+                relay,
+                None,
+                0,
+            ),
+            _endpoint: endpoint,
+            _stop: stop,
+            probe,
+            replies,
+        })
+    }
+
+    /// A relay on loopback: UDP via `serve`, TCP via `make_pair`.
+    async fn relay() -> (SocketAddr, SocketAddr) {
+        let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ua = udp.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<relay_udp::Accepted>(64);
+        tokio::spawn(relay_udp::serve(Arc::new(udp), |_| false, tx));
+        let l2 = limiter.clone();
+        tokio::spawn(async move {
+            while let Some(acc) = rx.recv().await {
+                let l = l2.clone();
+                tokio::spawn(async move {
+                    let addr = acc.addr;
+                    make_pair_(KcpLeg { stream: acc.stream, _guard: acc.guard, rtt: acc.rtt }, addr, "", l).await;
+                });
+            }
+        });
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ta = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, a)) = tcp.accept().await {
+                let l = limiter.clone();
+                tokio::spawn(async move {
+                    let _ = make_pair(s, a, "", l, false).await;
+                });
+            }
+        });
+        (ua, ta)
+    }
+
+    fn request(uuid: &str) -> RendezvousMessage {
+        let mut m = RendezvousMessage::new();
+        m.set_request_relay(RequestRelay {
+            uuid: uuid.to_owned(),
+            ..Default::default()
+        });
+        m
+    }
+
+    async fn exchange(a: &mut FramedStream, b: &mut FramedStream) {
+        // Big enough to span many KCP segments.
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        a.send_bytes(Bytes::from(big.clone())).await.unwrap();
+        let got = timeout(5_000, b.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(&got[..], &big[..]);
+        b.send_bytes(Bytes::from_static(b"pong")).await.unwrap();
+        let got = timeout(5_000, a.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(&got[..], b"pong");
+    }
+
+    #[tokio::test]
+    async fn kcp_leg_pairs_with_tcp_leg() {
+        let (ua, ta) = relay().await;
+        let mut k = kcp_client(ua, 0).await.unwrap();
+        k.stream.send(&request("udp-test-1")).await.unwrap();
+        sleep(0.2).await;
+        let mut t = hbb_common::tcp::FramedStream::new(ta, None, 3_000).await.unwrap();
+        t.send(&request("udp-test-1")).await.unwrap();
+        sleep(0.3).await;
+        exchange(&mut k.stream, &mut t).await;
+    }
+
+    #[tokio::test]
+    async fn kcp_legs_pair_with_fec() {
+        let (ua, _) = relay().await;
+        let mut a = kcp_client(ua, 4).await.unwrap();
+        let mut b = kcp_client(ua, 0).await.unwrap();
+        a.stream.send(&request("udp-test-2")).await.unwrap();
+        sleep(0.2).await;
+        b.stream.send(&request("udp-test-2")).await.unwrap();
+        sleep(0.3).await;
+        exchange(&mut a.stream, &mut b.stream).await;
+    }
+
+    /// The relay's peer-leg time in a probe reply: `PL || u32 BE`.
+    async fn probe_peer_ms(c: &mut Client, seq: u32) -> u32 {
+        c.probe.send(seq).await.unwrap();
+        let r = timeout(2_000, c.replies.recv()).await.unwrap().unwrap();
+        assert_eq!(r.len(), 200, "the reply echoes the probe");
+        assert_eq!(&r[KCP_HDR + 4..KCP_HDR + 8], &seq.to_be_bytes());
+        assert_eq!(&r[KCP_HDR + 8..KCP_HDR + 10], b"PL");
+        u32::from_be_bytes([r[KCP_HDR + 10], r[KCP_HDR + 11], r[KCP_HDR + 12], r[KCP_HDR + 13]])
+    }
+
+    /// 1.9.2 P1-e: once two KCP legs are paired, a probe on one is answered
+    /// with the other leg's measured round trip; before pairing (or against a
+    /// TCP partner) it is "unknown".
+    #[tokio::test]
+    async fn probe_reply_carries_the_other_legs_rtt() {
+        let (ua, ta) = relay().await;
+        let mut a = kcp_client(ua, 0).await.unwrap();
+        let mut b = kcp_client(ua, 4).await.unwrap();
+        a.stream.send(&request("udp-test-3")).await.unwrap();
+        sleep(0.3).await;
+        assert_eq!(probe_peer_ms(&mut a, 1).await, relay_udp::RTT_UNKNOWN);
+        b.stream.send(&request("udp-test-3")).await.unwrap();
+        sleep(0.3).await;
+        let ms = probe_peer_ms(&mut a, 2).await;
+        assert!(ms < 50, "loopback leg: {ms} ms");
+        assert!(probe_peer_ms(&mut b, 3).await < 50);
+        // The session itself is untouched by the probes and leg pings.
+        exchange(&mut a.stream, &mut b.stream).await;
+
+        let mut k = kcp_client(ua, 0).await.unwrap();
+        k.stream.send(&request("udp-test-4")).await.unwrap();
+        sleep(0.2).await;
+        let mut t = hbb_common::tcp::FramedStream::new(ta, None, 3_000).await.unwrap();
+        t.send(&request("udp-test-4")).await.unwrap();
+        sleep(0.3).await;
+        assert_eq!(probe_peer_ms(&mut k, 4).await, relay_udp::RTT_UNKNOWN);
+        exchange(&mut k.stream, &mut t).await;
+    }
+
+    #[tokio::test]
+    async fn new_sessions_per_ip_are_capped() {
+        let (ua, _) = relay().await;
+        let mut keep = vec![];
+        for _ in 0..relay_udp::PER_IP_NEW {
+            keep.push(kcp_client(ua, 0).await.expect("within the cap"));
+        }
+        assert!(kcp_client(ua, 0).await.is_err(), "over the cap must not get a session");
+    }
 }

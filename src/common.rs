@@ -1,6 +1,6 @@
 use clap::App;
 use hbb_common::{
-    allow_err, anyhow::{Context, Result}, get_version_number, log, tokio, ResultType
+    anyhow::{Context, Result}, log, ResultType
 };
 use ini::Ini;
 use sodiumoxide::crypto::sign;
@@ -111,6 +111,9 @@ fn arg_name(name: &str) -> String {
 }
 
 #[allow(dead_code)]
+/// The upstream rustdesk-server release this fork is based on.
+pub const UPSTREAM_VERSION: &str = "1.1.17";
+
 #[inline]
 pub fn set_arg(name: &str, value: &str) {
     std::env::set_var(arg_name(name), value);
@@ -118,8 +121,13 @@ pub fn set_arg(name: &str, value: &str) {
 
 #[allow(dead_code)]
 pub fn init_args(args: &str, name: &str, about: &str) {
+    // LOCAL FORK (1.6.0): our version tracks FastRustDesk; say which upstream
+    // rustdesk-server it is built on.
+    let version: &'static str = Box::leak(
+        format!("{} (rustdesk-server {})", crate::version::VERSION, UPSTREAM_VERSION).into_boxed_str(),
+    );
     let matches = App::new(name)
-        .version(crate::version::VERSION)
+        .version(version)
         .author("Purslane Ltd. <info@rustdesk.com>")
         .about(about)
         .args_from_usage(args)
@@ -279,36 +287,19 @@ pub async fn listen_signal() -> Result<()> {
 }
 
 
-pub fn check_software_update() {
-    const ONE_DAY_IN_SECONDS: u64 = 60 * 60 * 24;
-    std::thread::spawn(move || loop {
-        std::thread::spawn(move || allow_err!(check_software_update_()));
-        std::thread::sleep(std::time::Duration::from_secs(ONE_DAY_IN_SECONDS));
-    });
-}
+/// LOCAL FORK (1.8.0): the running service's PID, in its working directory.
+/// `FastRDServer-utils` reads it to send SIGUSR1 after changing accounts.
+#[allow(dead_code)]
+pub const PID_FILE: &str = "FastRDServer.pid";
 
-#[tokio::main(flavor = "current_thread")]
-async fn check_software_update_() -> hbb_common::ResultType<()> {
-    let (request, url) = hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_SERVER.to_string());
-    let latest_release_response = reqwest::Client::builder().build()?
-        .post(url)
-        .json(&request)
-        .send()
-        .await?;
-
-    let bytes = latest_release_response.bytes().await?;
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
-    let latest_release_version = response_url.rsplit('/').next().unwrap_or_default();
-    if get_version_number(&latest_release_version) > get_version_number(crate::version::VERSION) {
-       log::info!("new version is available: {}", latest_release_version);
-    }
-    Ok(())
-}
+// LOCAL FORK (1.8.0, D09): upstream's daily `check_software_update` is gone. It
+// posted a host fingerprint to the upstream vendor's version API and compared
+// against upstream's version numbers, which mean nothing for this fork.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::tokio;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]

@@ -134,10 +134,15 @@ impl RendezvousServer {
         key: &str,
         rmem: usize,
     ) -> ResultType<()> {
+        // 1.8.0: before anything slow (database, migrations), so a SIGHUP or
+        // SIGUSR1 during start-up neither kills the process nor gets lost.
+        crate::api::install_signal_handlers();
+        // Checked before get_server_sk, which creates the key file.
+        let key_file_existed = std::path::Path::new("id_ed25519").exists();
         let (key, sk) = Self::get_server_sk(key);
         let nat_port = port - 1;
         let ws_port = port + 2;
-        let pm = PeerMap::new().await?;
+        let pm = PeerMap::new(crate::peer::db_open_mode(key_file_existed)).await?;
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
@@ -200,13 +205,14 @@ impl RendezvousServer {
             if let Err(e) = crate::account::ensure_default_admin(&db).await {
                 log::error!("failed to seed default account: {e}");
             }
-            let api_port = (port - 2) as u16;
-            // The API reuses the rendezvous key pair for payload encryption --
-            // clients already hold the matching public key, so nothing new has to
-            // be distributed.
+            // The API reuses the rendezvous key pair for payload encryption and
+            // response signatures -- clients already hold the matching public
+            // key, so nothing new has to be distributed. Plain HTTP on port-2,
+            // HTTPS on port+4 (1.8.0), see api::serve.
             let api_sk = rs.inner.sk.clone();
+            let api_pm = rs.pm.clone();
             tokio::spawn(async move {
-                crate::api::serve(db, api_port, api_sk).await;
+                crate::api::serve(db, api_pm, port, api_sk).await;
             });
         }
         let test_addr = get_arg("TEST_HBBS");
@@ -521,42 +527,18 @@ impl RendezvousServer {
                     // in as. Done on every RegisterPk rather than only when
                     // `changed`, because signing in or out does not alter the pk --
                     // gating it on `changed` would leave the grouping stale.
-                    {
+                    //
+                    // 1.8.0 (D12): this path is unauthenticated (plain UDP, no
+                    // device signature), so it is the legacy one: 1.8 clients bind
+                    // through the signed heartbeat / `/api/fast/bind` and send an
+                    // empty token here. `FAST_LEGACY_BIND=N` turns it off once no
+                    // 1.7 client is left.
+                    if !rk.account_token.is_empty() {
                         let token = rk.account_token.clone();
                         let db = self.pm.db.clone();
                         let id2 = id2.clone();
                         tokio::spawn(async move {
-                            // Three cases, and the empty one is the reason this is
-                            // not a one-liner:
-                            //
-                            //   * no token   -> leave the binding alone. The device
-                            //     simply is not signed in. An earlier version wrote
-                            //     None here, which meant every registration from a
-                            //     signed-out device silently wiped whatever
-                            //     `FastRDServer-utils user bind` had assigned --
-                            //     making that command useless, since a device
-                            //     re-registers on every restart.
-                            //   * valid token -> bind to that user.
-                            //   * bad token   -> clear. The device is claiming an
-                            //     identity it cannot prove, and leaving the old
-                            //     owner in place would be worse.
-                            if token.is_empty() {
-                                return;
-                            }
-                            let owner = match db.user_by_token(&token).await {
-                                Ok(Some(u)) => Some(u.guid),
-                                _ => {
-                                    log::warn!(
-                                        "{} registered with an unusable account token; \
-                                         clearing its binding",
-                                        id2
-                                    );
-                                    None
-                                }
-                            };
-                            if let Err(e) = db.set_peer_user(&id2, owner.as_deref()).await {
-                                log::error!("set_peer_user failed: {e}");
-                            }
+                            crate::fast::legacy_register_binding(&db, &id2, &token).await;
                         });
                     }
                     let mut msg_out = RendezvousMessage::new();
@@ -662,6 +644,12 @@ impl RendezvousServer {
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
+                    // LOCAL FORK (1.6.0): account IP blacklist (fast.rs). Dropped
+                    // silently; the requester just times out, as if offline.
+                    if crate::fast::ip_blocked_for(&rf.id, addr.ip()) {
+                        log::warn!("relay request from {} to {} refused: blacklisted IP", addr, rf.id);
+                        return true;
+                    }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
@@ -679,6 +667,10 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     rr.socket_addr = Default::default();
+                    // 1.9 (P0-1): private candidates only, at most 4.
+                    let (c, sec) = filter_candidates(&rr.fast_candidates, &rr.fast_candidate_secret);
+                    rr.fast_candidates = c;
+                    rr.fast_candidate_secret = sec;
                     let id = rr.id();
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id.to_owned()).await;
@@ -792,10 +784,13 @@ impl RendezvousServer {
             &addr
         );
         let mut msg_out = RendezvousMessage::new();
+        let (fast_candidates, fast_candidate_secret) = private_candidates(&phs);
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
-            pk: self.get_pk(&phs.version, phs.id).await,
+            pk: self.get_pk(&phs.version, phs.id.clone()).await,
             relay_server: phs.relay_server.clone(),
+            fast_candidates,
+            fast_candidate_secret,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -855,11 +850,14 @@ impl RendezvousServer {
             addr_a
         );
         let mut msg_out = RendezvousMessage::new();
+        let (fast_candidates, fast_candidate_secret) = private_candidates(&phs);
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(addr).into(),
-            pk: self.get_pk(&phs.version, phs.id).await,
+            pk: self.get_pk(&phs.version, phs.id.clone()).await,
             relay_server: phs.relay_server.clone(),
             is_udp: true,
+            fast_candidates,
+            fast_candidate_secret,
             ..Default::default()
         };
         if let Ok(t) = phs.nat_type.enum_value() {
@@ -915,7 +913,12 @@ impl RendezvousServer {
         if account_token.is_empty() {
             return false;
         }
-        let Ok(Some(user)) = self.pm.db.user_by_token(account_token).await else {
+        // D19 step 2: a one-time proof bound to this target, or (while
+        // FAST_RDV_RAW=Y) a raw rdv token -- api tokens too while
+        // FAST_RDV_ONLY=N (1.7 clients). A busy database answers "no": a
+        // password prompt, never a wrong grant.
+        let Some(user) = crate::rdvproof::signalling_user(&self.pm.db, account_token, target_id).await
+        else {
             return false;
         };
         let Ok(Some(peer)) = self.pm.db.get_peer(target_id).await else {
@@ -958,7 +961,12 @@ impl RendezvousServer {
                 let r = peer.read().await;
                 (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
             };
-            if elapsed >= REG_TIMEOUT {
+            // LOCAL FORK (1.6.0): a blacklisted source IP sees the device as
+            // offline (design 5.5), so the request is never forwarded.
+            if elapsed >= REG_TIMEOUT || crate::fast::ip_blocked_for(&id, addr.ip()) {
+                if elapsed < REG_TIMEOUT {
+                    log::warn!("punch hole from {} to {} refused: blacklisted IP", addr, id);
+                }
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
@@ -1110,24 +1118,66 @@ impl RendezvousServer {
             });
             return stream.send(&msg_out).await;
         }
+        // 1.8.0 (D06/S9): at most LISTPEERS_PER_MIN per credential that
+        // resolves; no token, or one that does not resolve, is counted against
+        // the source IP -- checked before the database is asked.
+        let limited = |msg_out: &mut RendezvousMessage| {
+            log::warn!("list_peers from {} rate limited", addr);
+            msg_out.set_list_peers_response(ListPeersResponse {
+                error: "rate_limited".to_owned(),
+                ..Default::default()
+            });
+        };
+        // D19 step 2: proofs differ on every request; limits count the token.
+        let cred_key = crate::rdvproof::credential_key(&lp.account_token);
+        if !crate::ratelimit::listpeers_pre(&cred_key, addr.ip()) {
+            limited(&mut msg_out);
+            return stream.send(&msg_out).await;
+        }
         // With a valid account token the answer is narrowed to that account's
         // devices. Without one it stays the full roster -- the behaviour before
         // accounts existed, so a client that has not signed in is not suddenly
-        // shown an empty list.
+        // shown an empty list -- unless FAST_LISTPEERS_TOKEN=Y (D05), which
+        // answers `login_required` and no peers instead.
         let owner = if lp.account_token.is_empty() {
             None
         } else {
-            match self.pm.db.user_by_token(&lp.account_token).await {
-                Ok(Some(u)) => Some(u.guid),
-                _ => {
-                    log::warn!("list_peers from {} presented an unusable token", addr);
-                    // Fall back to the unfiltered view rather than erroring: an
-                    // expired token should degrade to "not signed in", not break
-                    // the panel.
-                    None
+            // D19 step 2: proofs for ListPeers name the target "*list".
+            let owner = match crate::rdvproof::signalling_lookup(
+                &self.pm.db,
+                &lp.account_token,
+                crate::rdvproof::LIST_TARGET,
+            )
+            .await
+            {
+                Ok(u) => u.map(|u| u.guid),
+                Err(()) => {
+                    // D10: a database that cannot answer gets an empty list,
+                    // never the full one.
+                    log::warn!("list_peers from {}: database busy", addr);
+                    msg_out.set_list_peers_response(ListPeersResponse::default());
+                    return stream.send(&msg_out).await;
                 }
+            };
+            if !crate::ratelimit::listpeers_post(&cred_key, owner.is_some(), addr.ip()) {
+                limited(&mut msg_out);
+                return stream.send(&msg_out).await;
             }
+            if owner.is_none() {
+                log::warn!("list_peers from {} presented an unusable token", addr);
+                // Fall back to the unfiltered view rather than erroring: an
+                // expired token should degrade to "not signed in", not break
+                // the panel.
+            }
+            owner
         };
+        if owner.is_none() && crate::switches::listpeers_token() {
+            msg_out.set_list_peers_response(ListPeersResponse {
+                error: "login_required".to_owned(),
+                ..Default::default()
+            });
+            return stream.send(&msg_out).await;
+        }
         let peers = match &owner {
             Some(guid) => {
                 self.pm
@@ -1766,9 +1816,79 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
     Ok(s)
 }
 
+/// FastRustDesk 1.9 (P0-1): the private addresses a peer says it is listening
+/// on, passed to the requester with their secret. Only RFC 1918 and CGNAT
+/// (100.64/10, used by Tailscale and similar) IPv4 addresses, at most 4:
+/// anything else would let a peer point controllers at arbitrary hosts.
+pub(crate) const MAX_CANDIDATES: usize = 4;
+
+pub(crate) fn is_private_candidate(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn private_candidates(phs: &PunchHoleSent) -> (Vec<hbb_common::bytes::Bytes>, hbb_common::bytes::Bytes) {
+    filter_candidates(&phs.fast_candidates, &phs.fast_candidate_secret)
+}
+
+/// The same filter for any message carrying candidates (PunchHoleSent,
+/// RelayResponse).
+fn filter_candidates(
+    cands: &[hbb_common::bytes::Bytes],
+    secret: &hbb_common::bytes::Bytes,
+) -> (Vec<hbb_common::bytes::Bytes>, hbb_common::bytes::Bytes) {
+    if secret.len() != 16 {
+        return (Vec::new(), hbb_common::bytes::Bytes::new());
+    }
+    let list: Vec<hbb_common::bytes::Bytes> = cands
+        .iter()
+        .filter(|c| {
+            let a = AddrMangle::decode(c);
+            a.port() != 0 && is_private_candidate(a.ip())
+        })
+        .take(MAX_CANDIDATES)
+        .cloned()
+        .collect();
+    if list.is_empty() {
+        return (Vec::new(), hbb_common::bytes::Bytes::new());
+    }
+    (list, secret.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidates_are_private_and_capped() {
+        let enc = |s: &str| -> hbb_common::bytes::Bytes { AddrMangle::encode(s.parse().unwrap()).into() };
+        let mut phs = PunchHoleSent {
+            fast_candidates: vec![
+                enc("192.168.1.81:50001"),
+                enc("8.8.8.8:50001"),       // public: dropped
+                enc("10.0.0.21:50001"),
+                enc("100.100.1.2:50001"),   // CGNAT / Tailscale: kept
+                enc("127.0.0.1:50001"),     // loopback: dropped
+                enc("169.254.1.1:50001"),   // link-local: dropped
+                enc("172.16.0.5:50001"),
+                enc("172.20.0.6:50001"),    // fifth private: over the cap
+            ],
+            fast_candidate_secret: vec![7u8; 16].into(),
+            ..Default::default()
+        };
+        let (list, secret) = private_candidates(&phs);
+        let got: Vec<String> = list.iter().map(|b| AddrMangle::decode(b).to_string()).collect();
+        assert_eq!(got, vec!["192.168.1.81:50001", "10.0.0.21:50001", "100.100.1.2:50001", "172.16.0.5:50001"]);
+        assert_eq!(secret.len(), 16);
+        // Without a proper secret nothing is passed on.
+        phs.fast_candidate_secret = vec![1u8; 8].into();
+        assert!(private_candidates(&phs).0.is_empty());
+    }
 
     #[hbb_common::tokio::test]
     async fn udp_listener_uses_bind_address() {

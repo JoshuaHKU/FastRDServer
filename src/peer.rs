@@ -34,6 +34,26 @@ pub(crate) struct PeerInfo {
     pub(crate) hostname: String,
     #[serde(default)]
     pub(crate) platform: String,
+    // 1.9.3: the name the device set for itself, from the signed /api/sysinfo
+    // (`fast_name`). Kept apart from `hostname`, which stays the real machine name
+    // for diagnosis, and declared here for the same reason as the fields below.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) name: String,
+    // LOCAL FORK (1.6.0): reported through /api/sysinfo, used by remote wake.
+    // Declared here, not just written into the JSON, because update_pk rewrites
+    // `info` from this struct and would otherwise drop them on every IP change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) nics: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) nics_at: i64,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub(crate) wol_hint: serde_json::Value,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub(crate) caps: serde_json::Value,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 pub(crate) struct Peer {
@@ -66,6 +86,51 @@ impl Default for Peer {
 
 pub(crate) type LockPeer = Arc<RwLock<Peer>>;
 
+/// `DB_URL`, default `./db_v2.sqlite3` in the working directory.
+pub(crate) fn db_url() -> String {
+    get_arg_opt("DB_URL").unwrap_or_else(|| {
+        let mut db = "db_v2.sqlite3".to_owned();
+        #[cfg(all(windows, not(debug_assertions)))]
+        {
+            if let Some(path) = hbb_common::config::Config::icon_path().parent() {
+                db = format!("{}\\{}", path.to_str().unwrap_or("."), db);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            db = format!("./{db}");
+        }
+        db
+    })
+}
+
+/// LOCAL FORK (1.8.0, D10): may the service create a missing database?
+///
+/// Only on a first start -- the data directory shows no sign of earlier use (no
+/// `id_ed25519` before this process started, no WAL/SHM files, no releases) --
+/// or when asked explicitly with `--init` / `FAST_DB_INIT=Y`. Otherwise a missing
+/// database is an error: silently starting on a new, empty one (wrong working
+/// directory, a lost mount) would drop every binding and mint a new admin.
+pub(crate) fn db_open_mode(key_file_existed: bool) -> database::OpenMode {
+    let explicit = std::env::args().any(|a| a == "--init")
+        || get_arg("FAST_DB_INIT").eq_ignore_ascii_case("y");
+    let file = database::db_file_path(&db_url());
+    let side = |ext: &str| {
+        let mut p = file.clone().into_os_string();
+        p.push(ext);
+        std::path::PathBuf::from(p).exists()
+    };
+    let used = key_file_existed
+        || side("-wal")
+        || side("-shm")
+        || crate::fast_update::release_dir().exists();
+    if explicit || file.exists() || !used {
+        database::OpenMode::Create
+    } else {
+        database::OpenMode::Existing
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerMap {
     map: Arc<RwLock<HashMap<String, LockPeer>>>,
@@ -73,25 +138,20 @@ pub(crate) struct PeerMap {
 }
 
 impl PeerMap {
-    pub(crate) async fn new() -> ResultType<Self> {
-        let db = get_arg_opt("DB_URL").unwrap_or_else(|| {
-            let mut db = "db_v2.sqlite3".to_owned();
-            #[cfg(all(windows, not(debug_assertions)))]
-            {
-                if let Some(path) = hbb_common::config::Config::icon_path().parent() {
-                    db = format!("{}\\{}", path.to_str().unwrap_or("."), db);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                db = format!("./{db}");
-            }
-            db
-        });
+    #[cfg(test)]
+    pub(crate) fn from_db(db: database::Database) -> Self {
+        Self {
+            map: Default::default(),
+            db,
+        }
+    }
+
+    pub(crate) async fn new(mode: database::OpenMode) -> ResultType<Self> {
+        let db = db_url();
         log::info!("DB_URL={}", db);
         let pm = Self {
             map: Default::default(),
-            db: database::Database::new(&db).await?,
+            db: database::Database::open(&db, mode).await?,
         };
         Ok(pm)
     }
@@ -147,6 +207,37 @@ impl PeerMap {
             log::info!("pk updated instead of insert");
         }
         register_pk_response::Result::OK
+    }
+
+    /// LOCAL FORK (1.6.0): store what /api/sysinfo reported, in memory and in the
+    /// table. Loads the peer first so an entry not yet in memory is not created
+    /// empty (which would lose its pk/uuid).
+    pub(crate) async fn set_fast_info(
+        &self,
+        id: &str,
+        nics: Vec<serde_json::Value>,
+        at: i64,
+        wol_hint: serde_json::Value,
+        caps: serde_json::Value,
+        // 1.9.3: `None` = the client did not send the field (older than 110);
+        // leave whatever is stored. `Some("")` = the user cleared it.
+        name: Option<String>,
+    ) -> ResultType<()> {
+        let Some(peer) = self.get(id).await else {
+            return Ok(());
+        };
+        let info = {
+            let mut w = peer.write().await;
+            if let Some(name) = name {
+                w.info.name = name;
+            }
+            w.info.nics = nics;
+            w.info.nics_at = at;
+            w.info.wol_hint = wol_hint;
+            w.info.caps = caps;
+            serde_json::to_string(&w.info).unwrap_or_default()
+        };
+        self.db.set_peer_info(id, &info).await
     }
 
     #[inline]
@@ -268,6 +359,7 @@ impl PeerMap {
                 last_reg_ms,
                 hostname: stored.hostname,
                 platform: stored.platform,
+                name: stored.name,
                 ..Default::default()
             });
         }

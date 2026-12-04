@@ -2,250 +2,226 @@
 
 # FastRDServer
 
-**Self-hosted ID / relay server**, an **unofficial fork** of
-[rustdesk-server](https://github.com/rustdesk/rustdesk-server) open-source
-edition 1.1.17.
+**The self-hosted server for FastRustDesk.** Besides ID registration and relaying, it gives you, on your own
+machine: accounts, passwordless access within an account, a device list, Wake-on-LAN, an access log with
+alerts, client update distribution, and a round of hardening for servers exposed to the internet.
 
-Companion client: **FastRustDesk** (same author, separate repository).
+An **unofficial fork** of [rustdesk-server](https://github.com/rustdesk/rustdesk-server) open-source edition
+**1.1.17**, currently at **1.9.3**. Companion client: **FastRustDesk 1.9.0** (same author, separate repository,
+based on RustDesk 1.4.9). The two are meant to be used together.
 
 ---
 
 > ### ⚠️ Unofficial fork
 >
-> This is an **unofficial personal fork** of rustdesk-server. It is **not
-> affiliated with, endorsed by, or supported by** RustDesk or Purslane Ltd.
-> "RustDesk" is a trademark of Purslane Ltd.
+> This is an **unofficial personal fork** of rustdesk-server. It is **not affiliated with, endorsed by, or
+> supported by** RustDesk or Purslane Ltd. "RustDesk" is a trademark of Purslane Ltd; it appears here only to
+> describe where the code comes from.
 >
-> A **personal build**: **no commercial support**, **no warranty**.
-> Please do **not** report problems with this fork to RustDesk upstream.
+> A **personal build**: **no commercial support**, **no warranty**, no fitness for any particular purpose.
+> Please do **not** report problems with this fork to RustDesk upstream; it is not their code.
 
 ---
 
-## Three binaries
+## At a glance
 
-| Program | Role | Upstream name |
+The open-source rustdesk-server does two things: ID registration and relaying. Accounts, groups, address books
+and auditing belong to the commercial RustDesk Server Pro, so with a self-hosted open-source server the client's
+"Address book" and "Accessible devices" pages are mostly empty. This fork fills that in, in the same process,
+with no extra web service or database.
+
+| | Capability | In one line |
 |---|---|---|
-| **`FastRDServer`** | ID registration, hole-punch signalling, account API | `hbbs` |
-| **`FastRDRelay`** | Relay when hole punching fails | `hbbr` |
-| **`FastRDServer-utils`** | Admin CLI: accounts, passwords, device binding | `rustdesk-utils` |
+| 👥 | **Accounts, passwordless groups** | Devices bind to the account they sign in with; devices of one account connect without a password, decided on the server |
+| 📋 | **Your devices** | "Accessible devices" asks this server and gets only the signed-in account's devices, with device names |
+| 🔌 | **Device API, Wake-on-LAN** | Device-signed heartbeat / sysinfo / audit; an online device on the same LAN sends the magic packet |
+| 🔔 | **Audit, alerts, disconnect** | Every access is recorded; WeCom / Bark / webhook alerts; remote disconnect; IP / ID blacklists |
+| 📦 | **Update distribution** | Your server distributes client builds signed with an offline key; stable / test channels; no release key on the server |
+| 🕳️ | **UDP punching, private links, UDP relay** | The server half of UDP hole punching; private-address candidates for devices on one LAN / VPN; KCP over UDP through the relay |
+| 🔒 | **Hardening** | Built-in HTTPS, sealed login, split credentials, device-signed binding, rate limits, encrypted backups, no phoning home |
 
-## What this adds over the open-source edition
+## Features
 
-The open-source rustdesk-server does two things: register IDs and relay traffic.
-**Accounts, groups and the address book are RustDesk Server Pro features** — the
-open-source edition has none of them, which is why the client's "Address book"
-and "Accessible devices" tabs are effectively dead on a self-hosted setup.
+### 1. Accounts and passwordless access
 
-This fork fills that in, **without adding a single new crate** — everything is
-built from dependencies the open-source edition already carries:
+- Accounts live in the server's SQLite database; passwords are salted **Argon2id** hashes, at least 10 characters.
+- Everything is managed with `FastRDServer-utils`: add, passwd, disable / enable, delete, admin, devices, bind, unbind.
+  Changing a password or disabling an account **revokes all its sign-ins at once**.
+- A new server gets a **random admin password** in the data directory's `initial-admin-password` (mode 0600);
+  the file is deleted once the password is changed. There is no admin/admin.
+- Devices **bind to the account** they sign in with; devices of one account form a group. From 1.8, binding
+  only happens through device-signed requests, so knowing a device ID is not enough to claim it.
+- **Passwordless within an account**: the controlling side's punch request carries a credential, the server
+  compares its account with the target device's, and sets `PunchHole.same_account`. This relaxes the
+  password, **not consent**: a device set to require manual approval still asks.
 
-### 1. Accounts
+### 2. Device list
 
-Two tables, `user` and `user_token`, in the existing SQLite database. Passwords
-are salted and hashed with **argon2id13** (sodiumoxide is already a dependency).
+A signalling message lets the client ask this server for its devices: ID, online state, device name, hostname,
+platform, last registration. Devices report hostname and platform at registration, and from 1.9.3 the **device
+name** set on the device itself (up to 32 characters, via the signed `/api/sysinfo`, returned as
+`PeerBrief.name`). Enumeration always checks the server key; with `FAST_LISTPEERS_TOKEN=Y` it returns nothing
+without sign-in and only the account's own devices with it.
 
-```bash
-FastRDServer-utils user add <name> <password>
-FastRDServer-utils user passwd <name> <new-password>   # also signs out that user everywhere
-FastRDServer-utils user disable <name>
-FastRDServer-utils user list
-```
+### 3. Device API and Wake-on-LAN
 
-The server creates **admin/admin** on first start. Change it immediately.
+`/api/heartbeat`, `/api/sysinfo`, `/api/audit/*` (which upstream clients already call) plus `/api/fast/*`.
+Requests are signed with the device's own key and checked against the key it registered; heartbeat replies
+are signed with the server key, bound to the request nonce, and **nothing in an unverified reply is acted on**.
+The server can change only the two blacklist options on a device. Pending commands survive a server restart.
 
-The HTTP API listens on `<signalling port> - 2`:
-`/api/login`, `/api/currentUser`, `/api/logout`, `/api/ab` (address book),
-`/api/password` (self-service change while signed in).
+Wake-on-LAN picks up to two online devices of the same account, scored by shared subnet, public address and
+wired NIC; they send the magic packet on their next heartbeat. Older devices' MACs can be entered with
+`FastRDServer-utils peer nics`.
 
-> **Login payloads are sealed with a libsodium sealed box** — anonymous
-> public-key encryption, no handshake and no certificates. The server's ed25519
-> signing key is converted to a curve25519 public key that the client uses to
-> seal the credentials, so **the password never crosses the wire in the clear**
-> even though the port speaks plain HTTP.
->
-> This is a deliberate compromise for deployments with no TLS available. It
-> protects the credential; it does not protect metadata, and it is not a
-> substitute for TLS. If you expose this port, put a TLS reverse proxy in front.
+### 4. Audit, alerts, disconnect, blacklists
 
-### 2. Devices grouped by account
+Sessions, file transfers and security events are stored (180 days by default, `AUDIT_RETENTION_DAYS`).
+Remote disconnect takes about 3 seconds. Alerts go to WeCom, Bark or a JSON webhook per account; alert URLs are
+SSRF-guarded (http/https only, every resolved address must be public, no redirects, `NOTIFY_ALLOW_HOSTS` for
+LAN receivers). Account-level IP (CIDR allowed) and device-ID blacklists are enforced by the server and again
+by the controlled device. The server also alerts admins 20 days before its TLS certificate expires.
 
-After a client signs in, its token rides along on `RegisterPk` and the server
-binds the device to the account (`peer.user`). The device roster is filtered by
-group — **a signed-in user sees only their own devices**.
+### 5. Client update distribution
 
-Devices can also be assigned from the server, so you need not sign in on every
-machine:
+The server is only a repository: every release carries a manifest signed with an **offline release key**, and
+the server holds only the public key (`release add` verifies before storing). Stable and test channels,
+strictly increasing build numbers, the last 3 builds kept per channel, resumable downloads, "upgrade this
+device" pushes, and `ok` / `failed` / `rolled_back` reports in `release status`. `FAST_UPDATE=N` turns it off.
 
-```bash
-FastRDServer-utils user bind <account> <device-id>
-FastRDServer-utils user devices <account>
-FastRDServer-utils user unbind <device-id>
-```
+> The client only has this feature when built with your release public key (`FAST_RELEASE_PUBKEY`);
+> the public FastRustDesk binaries are built without it.
 
-> A registration **without** a token does **not** clear an assignment. A device
-> that is merely signed out is not evidence that it does not belong to the
-> account. Only an invalid token — a device claiming an identity it cannot prove
-> — clears the binding.
+### 6. UDP hole punching, private candidates, UDP relay
 
-### 3. Passwordless access within an account
+- **UDP hole punching**: the server answers NAT tests on the signalling port's UDP, forwards the requester's
+  UDP port, and turns the controlled side's UDP "punched" notice into a "UDP direct" reply. Clients need no
+  change; when punching fails they fall back as before. `UDP_PUNCH=N` turns it off.
+- **Private-address candidates (1.9.0)**: 1.9 clients attach up to 4 private addresses (RFC1918, 100.64/10) and
+  a one-time secret to punch and relay responses; the server drops non-private addresses and forwards the rest.
+- **Relay over UDP (1.9.1 / 1.9.2)**: the relay also accepts KCP on the same port number over UDP; optional FEC
+  on request; from 1.9.2 it measures each leg's round trip and reports the far leg in path-probe replies.
+  `FAST_RELAY_UDP=N` turns it off.
 
-The most useful thing about pairing this with FastRustDesk: **devices in the
-same account connect to each other without a password**.
+### 7. Hardening (1.8)
 
-The decision is made entirely on the server:
+- **Built-in HTTPS** on `P+4` (rustls in-process; PKCS#8 / RSA / EC keys; acme.sh output works). Hot reload on
+  `systemctl reload` or file change.
+- **Sealed login** (libsodium sealed box to the server key, timestamped, replay-refused within 240 s).
+- **Split credentials**: an API token and a signalling credential per sign-in; only SHA-256 hashes stored.
+  New clients send a one-time HMAC proof bound to the target device instead of the credential itself.
+- **Device-signed binding** with monotonic sequence numbers; signed caps and replies against downgrade.
+- **Rate limits and DoS limits** on logins, tokens, device requests, body sizes and slow connections.
+- **No phoning home**: upstream's daily version ping is removed.
+- Remaining risks are spelled out in the Chinese README (signalling is still plain TCP; a database copy could
+  forge signalling proofs, hence encrypted backups).
 
-```
-client   PunchHoleRequest.account_token ──▶ server
-                                            ├ token → user
-                                            ├ target device's peer.user
-                                            └ same?
-server   PunchHole.same_account ──▶ controlled side ──▶ password check skipped
-```
+### 8. Operations
 
-Three cases all answer "no": no token, an invalid or expired token, or a target
-device not bound to any account.
+`FastRDServer-utils` groups: `user`, `token`, `audit`, `peer nics`, `release`, `backup`, `doctor`,
+`genkeypair` / `validatekeypair`. It switches to the data directory (`FASTRD_DATA`), re-executes as `fastrd`
+when run through sudo, and signals the running server to pick up changes. The schema is versioned and migrated
+on start; a missing database stops the server instead of silently creating an empty one.
 
-> This exemption sits **after** the controlled side's "ask me first" gate — a
-> machine configured to require manual approval still asks.
-> **Grouping relaxes the password, not consent.**
->
-> The cost: the account token is a **bearer credential**. Whoever holds it
-> reaches every device in the group without a password. Acceptable for a private
-> deployment; not for an exposed one.
+Encrypted backups (`backup`, daily from the shipped timer) contain a consistent database snapshot, the server
+key pair, `release.pub`, `.env`, the TLS files and release manifests, encrypted to an **age public key**.
+`fastrd-backup-serve` is a forced-command script for a read-only pull account.
 
-### 4. Device enumeration
+The 1.8 restrictions are switched on in stages through environment variables (A: HTTPS on, plain port
+unchanged; B: clients move to 1.8; C: `FAST_LOGIN_PLAIN=loopback`, `FAST_LEGACY_BIND=N`,
+`FAST_LISTPEERS_TOKEN=Y`, `FAST_RDV_ONLY=Y`, `FAST_PLAIN_API=updates`; D: `FAST_PLAIN_API=off`;
+E: `FAST_RDV_RAW=N`). See [docs/environment-variables.md](docs/environment-variables.md).
 
-The client's "Accessible devices" tab needs the commercial API to have any data.
-This fork adds `ListPeersRequest` / `ListPeersResponse` to the rendezvous
-protocol so the client can ask this server directly for the roster (ID, online
-state, hostname, platform, last registration).
+## Ports
 
-> **The server key is mandatory on this request.** The adjacent online-state
-> query upstream does not check it — fine, because it only confirms the state of
-> an ID the caller already knows. Enumeration is different: without the check,
-> anyone who can reach the signalling port could harvest every device ID and IP
-> on the server.
+Only `-p` can be set (plus the HTTPS port); the rest are derived the same way on server and client.
 
-### 5. `RegisterPk` carries hostname and platform
+| Port (`-p 41116`) | Protocol | Use |
+|---|---|---|
+| `P-2` = 41114 | TCP | Plain API, kept for older clients (`FAST_PLAIN_API` narrows or closes it) |
+| `P-1` = 41115 | TCP | NAT type test |
+| `P` = 41116 | **TCP + UDP** | ID registration, signalling, UDP hole punching |
+| `P+1` = 41117 | **TCP + UDP** | Relay (FastRDRelay); UDP for 1.9's KCP relay |
+| `P+2` = 41118 | TCP | WebSocket ID server |
+| `P+3` = 41119 | TCP | WebSocket relay |
+| `P+4` = 41120 | TCP | **Account and device API over HTTPS** (`FAST_TLS_PORT`) |
 
-The server stored **only the IP**, so device lists were columns of nine-digit
-numbers with nothing to recognise. Devices now report hostname and platform when
-they register — on `RegisterPk` rather than in the heartbeat, because it is
-static information and the heartbeat runs every few seconds.
+Open each one in the firewall / cloud security group. A missing API port is confusing: remote control works,
+only sign-in and the device list fail.
 
-### 6. UDP hole punching (fast.2)
+## Requirements
 
-FastRustDesk / RustDesk 1.4.x clients have long been able to punch a UDP hole
-(and run KCP over it), but the open-source server never played its part — that
-was left to the commercial edition. Every client `UDP NAT test` timed out, and
-whenever TCP punching failed the session fell back to the relay, **sending all
-video through the server**. This fork adds the three server-side pieces:
+- Linux x86_64. Prebuilt binaries are glibc-linked: Ubuntu 22.04 or equivalent and newer.
+- `libssl3`, `sqlite3`; `age` for encrypted backups.
+- **A domain name and a certificate for it.** The public FastRustDesk binaries verify against the system's
+  public roots, so use a public CA (e.g. Let's Encrypt). A private CA needs your own client build with
+  `FAST_API_CA`. Clients configured with an IP address cannot reach the account API.
+- FastRustDesk for the extended features: 1.8+ for HTTPS, 1.9+ for private links, UDP relay and device names.
+  Upstream RustDesk clients can still use it as a plain ID / relay server.
 
-1. Answer `TestNatRequest` on the signalling port's **UDP** socket, telling the
-   client its port outside the NAT.
-2. When forwarding a `PunchHoleRequest`, pass the requester's `udp_port` and
-   `force_relay` on to the host in `PunchHole`.
-3. Accept the host's `PunchHoleSent` over UDP and answer the requester, on the
-   TCP connection it is waiting on, with `PunchHoleResponse { is_udp = true }`.
-
-**No client change and no client release are needed.** If the punch fails the
-client falls back to TCP punching and then to the relay, so **the worst case is
-the old behaviour**. A punched session no longer passes through the server; on a
-VPS billed by traffic, that saves essentially all of the session's relay traffic.
-
-- Whether a punch succeeds depends on both NATs: cone ↔ cone usually works;
-  symmetric NAT (phone hotspots, carrier-grade NAT) almost never does. A host
-  that sees a symmetric-NAT requester goes straight to the relay.
-- `PunchHoleSent` is accepted only from the device's **registered IP**;
-  `TestNatRequest` is rate-limited per source IP (40 per 10 s).
-- Set the environment variable `UDP_PUNCH=N` to turn all of this off.
-- Logs: server `UDP punch requested` / `UDP punch:`; client `UDP Hole Punched`.
-
-## Ports: one is configurable, the rest are derived
-
-Only `-p` can be set. Every other port is computed, by the same formula on both
-the server and the client:
-
-| Port (with `-p 21116`) | Protocol | Purpose | Derived as |
-|---|---|---|---|
-| 21114 | TCP | Account API (login / address book) | `port - 2` |
-| 21115 | TCP | NAT type probe | `port - 1` |
-| 21116 | **TCP + UDP** | ID registration, signalling (**do not omit UDP**) | `-p` |
-| 21117 | TCP | Relay | relay `-p` |
-| 21118 | TCP | WebSocket ID service | `port + 2` |
-| 21119 | TCP | WebSocket relay | relay `port + 2` |
-
-**All six need to be open, and the account API port is the one people forget** —
-with misleading consequences: remote control works perfectly, only address-book
-login times out.
-
-The client only needs `<host>:<signalling port>`; the rest follow.
-
-## Quick deployment
+## Quick start
 
 ```bash
-# Dependencies (the WebSocket ports pull in openssl; it is not optional)
-sudo apt-get install -y libssl3 sqlite3
-
+sudo apt-get install -y libssl3 sqlite3 age
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin fastrd
-sudo mkdir -p /home/FastRDSvr/{bin,data,logs}
+sudo mkdir -p /home/FastRDSvr/{bin,data,logs,tls,backup}
 sudo install -m 755 FastRDServer FastRDRelay FastRDServer-utils /home/FastRDSvr/bin/
-sudo chown -R fastrd:fastrd /home/FastRDSvr/data /home/FastRDSvr/logs
-
-sudo cp systemd/*.service /etc/systemd/system/    # edit the domain in them first
-sudo systemctl daemon-reload
-sudo systemctl enable --now FastRDServer FastRDRelay
-
-# The public key clients need
-sudo cat /home/FastRDSvr/data/id_ed25519.pub
+sudo chown -R fastrd:fastrd /home/FastRDSvr/{data,logs,backup}
+# certificate: fullchain.pem (leaf first) and key.pem in /home/FastRDSvr/tls/, readable by fastrd
+# edit -r in FastRDServer.service to rd.example.com:41117
+sudo cp systemd/FastRDServer.service systemd/FastRDRelay.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now FastRDServer FastRDRelay
+sudo cat /home/FastRDSvr/data/id_ed25519.pub; echo          # the Key clients need
+sudo cat /home/FastRDSvr/data/initial-admin-password; echo
+FastRDServer-utils user add <name>
+FastRDServer-utils doctor --domain rd.example.com
 ```
 
-`-k _` means "use the `id_ed25519` pair in the working directory, and **require
-clients to hold the matching public key**" — knowing the domain alone is not
-enough to use the server. The pair is generated on first start.
-
-Full instructions — verification, migrating from upstream hbbs/hbbr, what to back
-up — are in `INSTALL-FastRDServer-ubuntu.md` in the client repository (Chinese).
+Clients: ID server `rd.example.com:41116`, Key `<YOUR_SERVER_PUBLIC_KEY>`; sign in with the same account to
+form a group. **`data/id_ed25519` is the server's private key and identity**: back it up and keep it secret.
 
 ## Building from source
 
 ```bash
-sudo apt-get install -y libssl-dev pkg-config build-essential sqlite3
+sudo apt-get install -y libssl-dev pkg-config build-essential sqlite3 clang libclang-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-cargo build --release --all-features --locked
+git clone https://github.com/JoshuaHKU/FastRDServer.git && cd FastRDServer
+cargo build --release --locked
 ```
 
-`build.rs` generates `db_v2.sqlite3` from the checked-in `schema.sql` before
-compiling (schema only, zero rows), so a fresh clone builds as-is. **The
-`sqlite3` command must be installed.** To rebuild it by hand:
+1.9 depends on kcp-sys, whose build runs bindgen: install `clang` / `libclang-dev`. If it fails with
+`'stddef.h' file not found` (libclang without its builtin headers), set
+`KCP_SYS_EXTRA_HEADER_PATH=/usr/lib/gcc/x86_64-linux-gnu/<version>/include`, and `LIBCLANG_PATH` if libclang is elsewhere.
 
-```bash
-rm -f db_v2.sqlite3 && sqlite3 db_v2.sqlite3 < schema.sql
-```
+sqlx checks SQL at **compile** time against a schema-only `db_v2.sqlite3`; `build.rs` creates it from
+`schema.sql` with the `sqlite3` command. It has nothing to do with the runtime database (`DB_URL`).
 
-> Why the file has to exist: sqlx validates SQL at **compile** time
-> (`sqlx::query!`), by opening the database named in `.env`'s `DATABASE_URL` and
-> reading its schema. Without it the build fails across `src/database.rs` with
-> `unable to open database file` — which reads like a runtime problem and is not.
-> This database is only for compile-time checking; the runtime one lives in the
-> service's working directory and is unrelated.
+## Versions
 
-## What to back up
+| Version | Date | Main change | Client |
+|---|---|---|---|
+| **1.9.3** | 2026-12-04 | Device names | FastRustDesk 1.9.0 |
+| 1.9.2 | 2026-12-03 | Relay reports per-leg round trips | 1.9 |
+| 1.9.1 | 2026-12-03 | Relay accepts KCP over UDP | 1.9 |
+| 1.9.0 | 2026-12-02 | Forwards private-address candidates | 1.9 |
+| 1.8.0 | 2026-12-01 | HTTPS, sealed login, split credentials, signed binding, limits, encrypted backups | 1.8 |
+| 1.7.0 | 2026-11-30 | Client update distribution | 1.7 |
+| 1.6.0 | 2026-11-29 | Device API, Wake-on-LAN, audit and alerts, blacklists; version aligned with the client | 1.6 |
+| 1.1.17-fast.2 | 2026-11-25 | Server side of UDP hole punching | 1.4.9-fast / 1.5.0 |
 
-**`<working dir>/id_ed25519` is the server's private key and its identity.**
-Lose it and you have a different server: every client must change its key. Back
-it up separately, and do not leak it. `db_v2.sqlite3` holds the device table,
-the user table and the address book — back that up too.
+1.6.0–1.9.2 were released internally only; 1.9.3 includes all of them.
+
+## Relationship to upstream
+
+Base: rustdesk-server open-source **1.1.17**. Upstream's ID registration, relay, key checks, bandwidth control
+and runtime console are unchanged. The changes are in the account and device API, extra signalling fields
+(device enumeration, hostname and platform, passwordless decision, UDP punching, private candidates) and the
+admin tools; upstream's version ping is removed. They are not intended for upstream. For the official server,
+see [rustdesk/rustdesk-server](https://github.com/rustdesk/rustdesk-server).
 
 ## License
 
-**AGPL-3.0**, unchanged from upstream — see [LICENSE](LICENSE).
-
-As a derivative of an AGPL work, this project **must** be, and can only be,
-released under AGPL-3.0. The statements above about personal use, no commercial
-support and no warranty are the author's **statements**, **not** additional
-licence terms — AGPL-3.0 does not permit imposing further restrictions.
-
-⚠️ **The AGPL network clause matters especially for a server**: running it for
-yourself carries no obligation; **the moment you offer it as a service to
-others, you owe those users the corresponding source.**
+**AGPL-3.0**, as upstream; see [LICENSE](LICENSE). The "personal build, no support, no warranty" text above is
+a **statement**, not an extra licence term; AGPL-3.0 allows none. ⚠️ **The AGPL network clause matters for a
+server**: running it for yourself creates no obligation, but **offering a modified version as a service to
+others obliges you to offer them its source**.

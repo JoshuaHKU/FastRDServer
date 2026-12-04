@@ -6,7 +6,7 @@ It is NOT affiliated with, endorsed by, or supported by RustDesk or Purslane Ltd
 "RustDesk" is a trademark of Purslane Ltd.
 
 Upstream:  https://github.com/rustdesk/rustdesk-server
-Baseline:  1.1.17
+Baseline:  1.1.17; this fork's own version: 1.9.3
 License:   GNU Affero General Public License v3.0 (unchanged from upstream)
 
 Modifications made in this fork (summary; see README.md for detail):
@@ -24,6 +24,16 @@ Modifications made in this fork (summary; see README.md for detail):
     bind/unbind/devices for assigning devices to accounts.
   * Binaries renamed: hbbs -> FastRDServer, hbbr -> FastRDRelay,
     rustdesk-utils -> FastRDServer-utils.
+  * Server side of UDP hole punching (fast.2).
+  * Device API (signed heartbeat, sysinfo, audit), Wake-on-LAN proxy selection,
+    audit storage, alerts with SSRF guard, remote disconnect, blacklists (1.6).
+  * Client update distribution with offline-signed manifests (1.7).
+  * In-process HTTPS, sealed login, split and hashed credentials, signalling
+    proofs, device-signed binding, rate limits, encrypted backups, staged
+    tightening switches; upstream's version ping removed (1.8).
+  * Private-address candidate forwarding, relay over KCP/UDP with per-leg
+    round-trip reports (1.9.0-1.9.2); device names (1.9.3).
+  * Schema-only build database generated from schema.sql by build.rs.
 
 Per AGPL-3.0 section 5, this file and README.md carry prominent notice that the
 work is modified and what was changed. Modified source files additionally carry

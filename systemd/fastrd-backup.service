@@ -1,0 +1,21 @@
+# FastRDServer 1.8.0 (D11): daily encrypted backup, started by fastrd-backup.timer.
+# Needs: apt install age; /home/FastRDSvr/data/backup-recipients.txt with the age
+# PUBLIC key (age1...). The identity that decrypts never goes on this server.
+[Unit]
+Description=FastRDServer encrypted backup
+After=FastRDServer.service
+
+[Service]
+Type=oneshot
+User=fastrd
+Group=fastrd
+UMask=0022
+WorkingDirectory=/home/FastRDSvr/data
+Environment=FASTRD_DATA=/home/FastRDSvr/data
+Environment=FAST_TLS_CERT=/home/FastRDSvr/tls/fullchain.pem
+ExecStart=/home/FastRDSvr/bin/FastRDServer-utils backup --out /home/FastRDSvr/backup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/FastRDSvr/backup /home/FastRDSvr/data

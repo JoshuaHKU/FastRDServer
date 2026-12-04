@@ -47,7 +47,7 @@ in the inherited process environment.
 | `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. |
 | `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` forces every session through a relay (disables direct/hole‑punched connections). At runtime, send `always-use-relay Y` or `always-use-relay N` to the `hbbs` [loopback console](#runtime-console). |
 | `DB_URL` 🅴 | *(none)* | `./db_v2.sqlite3` | Path/URL of the SQLite database file. See [Database](#database). |
-| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
+| `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `4` | Size of the SQLite connection pool (FastRDServer 1.8.0: default raised from `1`; every acquire times out after 5 s). |
 | `UDP_PUNCH` | *(none)* | `Y` | **FastRDServer only.** `N` turns off the server side of UDP hole punching: no UDP `TestNatResponse`, no `udp_port` forwarded in `PunchHole`, and UDP `PunchHoleSent` is ignored. Clients then fall back to TCP punching / relay, as with the upstream server. |
 
 🅴 = set through the inherited process environment.
@@ -123,6 +123,15 @@ Use the corresponding configured ports if you changed `PORT`.
 At runtime the database location comes from **`DB_URL`** (default
 `./db_v2.sqlite3`). If unset, `hbbs` creates the SQLite file in its working
 directory.
+
+> **FastRDServer 1.8.0:** the service creates a missing database only on a
+> first start (the data directory shows no earlier use: no `id_ed25519` before
+> the start, no `-wal`/`-shm`, no `releases/`), or when started with `--init`
+> (or `FAST_DB_INIT=Y`). Otherwise a missing database stops the service with an
+> error instead of silently starting on an empty one. `FastRDServer-utils`
+> never creates a database, and refuses to upgrade an older schema unless given `--migrate` (upgrading to v3 while a 1.7 service still runs signs everyone out of it): stop the service, install the new binaries, start the service (it migrates), then use the CLI. When copying the database with the service
+> stopped, run `PRAGMA wal_checkpoint(TRUNCATE)` first or copy the `-wal` file
+> along with it.
 
 > **Do not confuse `DB_URL` with `DATABASE_URL`.** The `DATABASE_URL` entry in
 > the repository's `.env` is used **only at compile time** by `sqlx` to check SQL
@@ -257,6 +266,111 @@ ExecStart=/usr/bin/hbbs
 | 21117 | TCP | hbbr | Relay (`hbbr PORT`) |
 | 21118 | TCP | hbbs | WebSocket rendezvous (`PORT+2`) |
 | 21119 | TCP | hbbr | WebSocket relay (`hbbr PORT+2`) |
+| 21114 | TCP | hbbs (FastRDServer) | Account / device HTTP API, plain (`PORT-2`; scope set by `FAST_PLAIN_API`) |
+| 21120 | TCP | hbbs (FastRDServer) | Account / device HTTP API over TLS (`FAST_TLS_PORT`, default `PORT+4`) |
 
 Ports 21118/21119 are only needed for the web client; you can omit them
 otherwise.
+
+---
+
+## FastRDServer (fork) variables
+
+FastRDServer (the FastRustDesk fork of `hbbs`) adds an account and device API
+and the switches below. All are read like the upstream variables (flag-less:
+`.env`, `--config` file or inherited environment). `Y`/`N` switches also accept
+`yes`/`no`, `1`/`0`, `on`/`off`.
+
+### API listeners (1.8.0, D01)
+
+| Variable | Default | Description |
+|---|---|---|
+| `API_BIND` | all interfaces | Local IP both API listeners bind to. |
+| `FAST_TLS_PORT` | `PORT+4` | HTTPS API port (TLS terminated in-process with rustls). `0` disables TLS. If the certificate cannot be loaded the TLS listener waits and retries; the plain listener is unaffected. |
+| `FAST_TLS_CERT` | `/home/FastRDSvr/tls/fullchain.pem` | PEM certificate chain, leaf first. |
+| `FAST_TLS_KEY` | `/home/FastRDSvr/tls/key.pem` | PEM private key: PKCS#8, RSA (PKCS#1) or SEC1 EC (`openssl ecparam` / acme.sh output) all work. |
+| `FAST_PLAIN_API` | `full` | What the plain port (`PORT-2`) serves. `full`: everything (1.7 behaviour). `updates`: only `GET /api/fast/caps`, `POST /api/heartbeat`, `POST /api/sysinfo`, `POST /api/sysinfo_ver`, `POST /api/fast/update/check`, `GET /api/fast/update/file/:platform/:build`, `POST /api/fast/update/report`, `GET /api/health`; anything else answers HTTP 426 `{"error":"https_required"}`. `off`: no plain listener. |
+
+The certificate is reloaded on `SIGHUP` (`systemctl reload FastRDServer`) and
+when its files change (checked every 10 minutes). A failed reload keeps the old
+certificate and retries every 30 seconds. Once a day the server checks the
+expiry date; with fewer than 20 days left it writes alarm `2001`
+(`tls_expiring`, device `""`, info `{"days_left": n}`) and pushes it to every
+enabled admin's notification channels. Both listeners close connections whose
+request headers (or TLS handshake) take longer than 10 seconds.
+
+### Logins and credentials (1.8.0, D02–D06, D19)
+
+| Variable | Default | Description |
+|---|---|---|
+| `FAST_LOGIN_PLAIN` | `Y` | Whether `/api/login` and `/api/password` accept a plaintext body. `Y`: yes. `loopback`: only from `127.0.0.1`, `::1`, `::ffff:127.0.0.1`. `N`: never (`{"error":"Encrypted login required"}`). Sealed bodies are always accepted; a replayed sealed body within 240 s (twice the accepted clock skew) is refused (`Stale request`). `/api/logout` acts only on API tokens. |
+| `FAST_RDV_ONLY` | `N` | Signalling (same-account password-free access, ListPeers, legacy RegisterPk binding) accepts only the `rdv_token` issued at login. `N` also accepts the API token, which 1.7 clients use. Bearer endpoints accept only API tokens in every mode. |
+| `FAST_LISTPEERS_TOKEN` | `N` | `Y`: ListPeers without a valid credential answers `error: "login_required"` and no peers. `N`: such a request still gets the full roster (1.7 behaviour). |
+| `FAST_LEGACY_BIND` | `Y` | Bind a device to the account whose token it sends in `RegisterPk` (unauthenticated, 1.7 clients). `N`: only the device-signed heartbeat / `POST /api/fast/bind` bind (1.8 clients). |
+| `FAST_RDV_RAW` | `Y` | Signalling (PunchHole / RequestRelay / ListPeers) still accepts a raw token. 1.8 clients from build 87 send one-time `p1:` proofs instead (bound to the target device, valid 120 s, single use; D19 step 2). `N`: proofs only -- turn it off once every client sends them. |
+| `TRUSTED_PROXIES` | *(empty)* | IPs/CIDRs (comma or space separated) whose `X-Forwarded-For` is believed; the rightmost entry is then the client IP. Empty: the TCP peer is always the client IP. A reverse proxy on the same host makes every client look like loopback unless it is listed here. |
+| `NOTIFY_ALLOW_HOSTS` | *(empty)* | Host names (comma or space separated) a notification channel may use even though they resolve to a private or reserved address, e.g. a webhook receiver on the LAN. Without it every address a channel's host resolves to must be public (D14). |
+| `FAST_SELF_HOSTS` | *(empty)* | Extra names of this server. Notification channels may not point at them, at the relay host given with `-r`, or at the addresses those names resolve to (hairpin NAT would reach the router or the plain API port). |
+
+Fixed limits (not configurable): per (user name, IP) 5 failed logins in 300 s
+lock that pair for 300 s; per IP 20 login requests per 300 s (then HTTP 429
+`rate_limited`); per user name 30 failures in an hour add a 2 s delay to every
+further attempt; at most 2 password hashes run at once and a request that waits
+more than 3 s for one gets 429; Bearer calls 120/min per token; device-signed
+calls 60/min per device; ListPeers 20/min per credential (or source IP).
+Request bodies: 64 KB for JSON endpoints, 1 MB for `/api/ab`, 256 KB for
+device-signed endpoints; a body without `Content-Length` gets 411, any request carrying `Transfer-Encoding` gets 400, a body longer than its `Content-Length` (or 1 MB) is cut off, and the whole body must arrive within 15 s. Bearer and ListPeers requests whose token does not resolve are limited to 20/min per client IP (checked before the database lookup).
+
+A new database gets an `admin` account with a random 20-character password,
+written to `initial-admin-password` (mode 0600) in the data directory; only the
+path is logged. The file is deleted after that account's password is changed.
+An older deployment whose admin still has the password `admin` keeps working
+from loopback only, and the server logs an error at start-up. New passwords
+must have at least 10 characters.
+
+### Database (1.8.0, D10)
+
+| Variable | Default | Description |
+|---|---|---|
+| `MAX_DATABASE_CONNECTIONS` | `4` | Pool size; waits, connects and recycles time out after 5 s (HTTP 503 `server_busy`). |
+| `FAST_DB_INIT` | `N` | `Y` (or the `--init` flag) lets the service create a missing database even though the data directory has been used before. |
+| `FASTRD_DATA` | `/home/FastRDSvr/data` | Data directory `FastRDServer-utils` switches to before touching the database. When run as another user with `sudo` available, the CLI re-runs itself as `fastrd`. |
+
+The schema is versioned in `schema_version` (v1: the 1.7.0 layout, v2: queued
+commands and API inventory columns, v3: token kinds and hashed tokens).
+Migration runs automatically and is safe to repeat. Tokens are stored as
+sha256 hashes from v3 on; sign-ins issued before the upgrade keep working, but
+rolling back to 1.7.0 afterwards signs everyone out (remote control is not
+affected).
+
+### Device API, notifications, releases (1.6.0 / 1.7.0)
+
+| Variable | Default | Description |
+|---|---|---|
+| `FAST_HEARTBEAT` | `Y` | `N` stops advertising and serving the heartbeat command channel. |
+| `AUDIT_RETENTION_DAYS` | `180` | Access records older than this are purged hourly. |
+| `FAST_UPDATE` | `Y` | `N` turns release distribution off. |
+| `FAST_RELEASE_DIR` | `releases` | Release store, relative to the working directory. |
+| `FAST_RELEASE_PUBKEY` | *(none)* | Release public key for `FastRDServer-utils release add` (else `--pubkey` or `./release.pub`). |
+
+### Rollout check
+
+`FastRDServer-utils doctor --domain <domain> --ca <ca.pem>` checks that the
+TLS certificate (`FAST_TLS_CERT`, or `--cert`) loads with its key
+(`FAST_TLS_KEY`, or `--key`, when readable), is not expired or within 20 days
+of expiry, covers `<domain>`, and chains to `<ca.pem>` -- run it before any 1.8
+client is released.
+
+### Signals and files
+
+* `SIGHUP`: reload the TLS certificate. The shipped unit maps
+  `systemctl reload FastRDServer` to it.
+* Both handlers are installed first thing at start-up; a signal that arrives
+  while the database is still opening is acted on once the API is up.
+* `SIGUSR1`: refresh device bindings, blacklists and release caches now.
+  `FastRDServer-utils` sends it after changing accounts, tokens, bindings or
+  releases, using the PID in `FastRDServer.pid` (written to the working
+  directory at start-up and checked to be a FastRDServer process).
+* `systemd/fastrdserver.logrotate`: install as `/etc/logrotate.d/fastrdserver`
+  (daily, 14 kept, `copytruncate`).
+

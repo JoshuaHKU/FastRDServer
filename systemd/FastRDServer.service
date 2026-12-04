@@ -9,9 +9,14 @@ LimitNOFILE=1000000
 # -p 41116 是基准端口，其余四个由它派生，不能分别指定：
 #   41115 NAT 类型探测 (port-1)   41116 ID 注册/信令 (tcp+udp)
 #   41118 WebSocket ID (port+2)   41114 账号 HTTP API (port-2)
+#   41120 账号 HTTPS API (port+4，1.8.0 起，FAST_TLS_PORT 可改)
 # -r  打洞失败时下发给客户端的中继地址
 # -k _ 用工作目录下的 id_ed25519，并强制客户端持有匹配公钥
 ExecStart=/home/FastRDSvr/bin/FastRDServer -p 41116 -r rd.example.com:41117 -k _
+# 1.8.0: `systemctl reload FastRDServer` reloads the TLS certificate (acme.sh
+# reloadcmd). TLS settings (FAST_TLS_PORT/CERT/KEY, ...) go in the data
+# directory's .env; see docs/environment-variables.md.
+ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/home/FastRDSvr/data
 User=fastrd
 Group=fastrd

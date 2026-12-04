@@ -1,6 +1,6 @@
 [package]
 name = "hbbs"
-version = "1.1.17"
+version = "1.9.3"
 authors = ["rustdesk <info@rustdesk.com>"]
 edition = "2021"
 build = "build.rs"
@@ -29,6 +29,8 @@ serde_derive = "1.0"
 serde = "1.0"
 serde_json = "1.0"
 lazy_static = "1.4"
+# 1.8 (D14): notification URL parsing for the SSRF guard (already in Cargo.lock).
+url = "2"
 clap = "2"
 rust-ini = "0.18"
 minreq = { version = "2.4", features = ["punycode"] }
@@ -38,7 +40,7 @@ whoami = "1.2"
 base64 = "0.13"
 axum = { version = "0.5", features = ["headers"] }
 sqlx = { version = "0.6", features = [ "runtime-tokio-rustls", "sqlite", "macros", "chrono", "json" ] }
-deadpool = "0.8"
+deadpool = { version = "0.8", features = ["rt_tokio_1"] }
 async-trait = "0.1"
 async-speed-limit = { git = "https://github.com/open-trade/async-speed-limit" }
 uuid = { version = "1.0", features = ["v4"] }
@@ -56,9 +58,27 @@ http = "0.2"
 flexi_logger = { version = "0.22", features = ["async", "use_chrono_for_offset", "dont_minimize_extra_stacks"] }
 ipnetwork = "0.20"
 local-ip-address = "0.5.1"
+# 1.9.1 (P1-c): KCP legs on the relay; same revision as the FastRustDesk client.
+kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", rev = "32a6c09fc6223f54aea83981a6aa8995931d29be" }
 dns-lookup = "1.0.8"
 ping = "0.4.0"
 flate2 = "1.0"
+# 1.8.0 (D01): native TLS for the API. axum-server 0.4.7 is the last line built on
+# hyper 0.14 / axum 0.5; it uses the rustls 0.20 / tokio-rustls 0.23 already in
+# Cargo.lock via sqlx, so this adds no further copy of rustls.
+axum-server = { version = "=0.4.7", features = ["tls-rustls"] }
+rustls = "0.20"
+rustls-pemfile = "1"
+# doctor: chain and host-name checks of the TLS certificate (already in the lock via rustls 0.20).
+webpki = { version = "0.22", features = ["std"] }
+# doctor's chain check (nameConstraints-aware; webpki 0.22 is not)
+rustls_webpki = { package = "rustls-webpki", version = "=0.101.7", features = ["std"] }
+tower = "0.4"
+hyper = { version = "0.14", features = ["server", "tcp", "http1", "stream"] }
+# 1.8.0 (D04): prompt for passwords instead of taking them on the command line.
+rpassword = "7"
+# 1.8.0 (D03/D10): kill(2), getuid(2) for the CLI -> server refresh signal.
+libc = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 # https://github.com/rustdesk/rustdesk-server-pro/issues/189, using native-tls for better tls support
@@ -66,6 +86,11 @@ reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocki
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
+
+[dev-dependencies]
+rcgen = "0.13"
+tokio-rustls = "0.23"
+tempfile = "3"
 
 [build-dependencies]
 hbb_common = { path = "libs/hbb_common" }
